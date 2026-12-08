@@ -4,12 +4,12 @@
 #include <ctype.h>
 #include "disasm.h"
 
-/* Convert 16-bit word between Big-Endian (LC-3 binary) and Little-Endian (x86 host) */
+/* Convert 16-bit word between Big-Endian and Little-Endian */
 uint16_t swap16(uint16_t val) {
     return (val << 8) | (val >> 8);
 }
 
-/* Sign-extend a two's complement integer of given bit width to 16 bits */
+/* Sign-extend a two's complement integer to 16 bits */
 int16_t sign_extend(uint16_t val, int bits) {
     if ((val >> (bits - 1)) & 1) {
         val |= (0xFFFF << bits);
@@ -25,7 +25,6 @@ bool load_obj_file(const char *filename, uint16_t *memory, uint16_t *orig_addr, 
         return false;
     }
 
-    /* Read the 16-bit .ORIG header */
     uint16_t orig;
     if (fread(&orig, sizeof(uint16_t), 1, file) != 1) {
         fclose(file);
@@ -33,12 +32,11 @@ bool load_obj_file(const char *filename, uint16_t *memory, uint16_t *orig_addr, 
     }
     *orig_addr = swap16(orig);
 
-    /* Load subsequent instruction words */
     uint16_t curr = *orig_addr;
     uint16_t word;
     while (fread(&word, sizeof(uint16_t), 1, file) == 1) {
         memory[curr++] = swap16(word);
-        if (curr == 0) break; /* Guard against 16-bit address overflow */
+        if (curr == 0) break;
     }
     *max_addr = curr;
 
@@ -46,8 +44,8 @@ bool load_obj_file(const char *filename, uint16_t *memory, uint16_t *orig_addr, 
     return true;
 }
 
-/* Pass 1: Scan for control and memory instructions to populate branch/target labels */
-void pass1_scan_symbols(uint16_t *memory, uint16_t orig_addr, uint16_t max_addr) {
+/* Pass 1: Scan for control/memory instructions, populate symbols, count subroutines */
+void pass1_scan_symbols(uint16_t *memory, uint16_t orig_addr, uint16_t max_addr, AnalysisStats *stats) {
     char label_buf[32];
     for (uint16_t pc = orig_addr; pc < max_addr; pc++) {
         uint16_t instr = memory[pc];
@@ -63,6 +61,7 @@ void pass1_scan_symbols(uint16_t *memory, uint16_t orig_addr, uint16_t max_addr)
             int16_t offset11 = sign_extend(instr & 0x7FF, 11);
             target = pc + 1 + offset11;
             has_target = true;
+            stats->subroutine_count++;
         } else if (opcode == 0x2 || opcode == 0x3 || opcode == 0xA || opcode == 0xB || opcode == 0xE) {
             /* LD, ST, LDI, STI, LEA */
             int16_t offset9 = sign_extend(instr & 0x1FF, 9);
@@ -91,14 +90,15 @@ int detect_stringz(const uint16_t *memory, uint16_t pc, uint16_t max_addr) {
     return 0;
 }
 
-/* Pass 2: Disassemble a single instruction word with label resolution */
-void disassemble_instruction(uint16_t *memory, uint16_t pc) {
+/* Pass 2: Disassemble a single instruction and update classification metrics */
+void disassemble_instruction(uint16_t *memory, uint16_t pc, AnalysisStats *stats) {
     uint16_t instr = memory[pc];
     uint16_t opcode = (instr >> 12) & 0xF;
     uint16_t dr     = (instr >> 9) & 0x7;
     uint16_t sr1    = (instr >> 6) & 0x7;
 
-    /* Print label column if a label exists for current address */
+    stats->instructions++;
+
     const char *lbl = symbol_find(pc);
     if (lbl) {
         printf("%-11s", lbl);
@@ -110,6 +110,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
 
     switch (opcode) {
         case 0x0: { /* BR */
+            stats->control_ops++;
             uint16_t nzp = (instr >> 9) & 0x7;
             int16_t off9 = sign_extend(instr & 0x1FF, 9);
             uint16_t target = pc + 1 + off9;
@@ -122,6 +123,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
         }
         case 0x1: /* ADD */
+            stats->alu_ops++;
             if ((instr >> 5) & 0x1)
                 printf("ADD   R%d, R%d, #%d\n", dr, sr1, sign_extend(instr & 0x1F, 5));
             else
@@ -129,6 +131,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
 
         case 0x2: { /* LD */
+            stats->memory_ops++;
             int16_t off9 = sign_extend(instr & 0x1FF, 9);
             uint16_t target = pc + 1 + off9;
             const char *t_lbl = symbol_find(target);
@@ -136,6 +139,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
         }
         case 0x3: { /* ST */
+            stats->memory_ops++;
             int16_t off9 = sign_extend(instr & 0x1FF, 9);
             uint16_t target = pc + 1 + off9;
             const char *t_lbl = symbol_find(target);
@@ -143,6 +147,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
         }
         case 0x4: /* JSR / JSRR */
+            stats->control_ops++;
             if ((instr >> 11) & 0x1) {
                 int16_t off11 = sign_extend(instr & 0x7FF, 11);
                 uint16_t target = pc + 1 + off11;
@@ -154,6 +159,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
 
         case 0x5: /* AND */
+            stats->alu_ops++;
             if ((instr >> 5) & 0x1)
                 printf("AND   R%d, R%d, #%d\n", dr, sr1, sign_extend(instr & 0x1F, 5));
             else
@@ -161,22 +167,27 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
 
         case 0x6: /* LDR */
+            stats->memory_ops++;
             printf("LDR   R%d, R%d, #%d\n", dr, sr1, sign_extend(instr & 0x3F, 6));
             break;
 
         case 0x7: /* STR */
+            stats->memory_ops++;
             printf("STR   R%d, R%d, #%d\n", dr, sr1, sign_extend(instr & 0x3F, 6));
             break;
 
         case 0x8: /* RTI */
+            stats->control_ops++;
             printf("RTI\n");
             break;
 
         case 0x9: /* NOT */
+            stats->alu_ops++;
             printf("NOT   R%d, R%d\n", dr, sr1);
             break;
 
         case 0xA: { /* LDI */
+            stats->memory_ops++;
             int16_t off9 = sign_extend(instr & 0x1FF, 9);
             uint16_t target = pc + 1 + off9;
             const char *t_lbl = symbol_find(target);
@@ -184,6 +195,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
         }
         case 0xB: { /* STI */
+            stats->memory_ops++;
             int16_t off9 = sign_extend(instr & 0x1FF, 9);
             uint16_t target = pc + 1 + off9;
             const char *t_lbl = symbol_find(target);
@@ -191,6 +203,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
         }
         case 0xC: /* JMP / RET */
+            stats->control_ops++;
             if (sr1 == 7)
                 printf("RET\n");
             else
@@ -198,6 +211,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
 
         case 0xE: { /* LEA */
+            stats->memory_ops++;
             int16_t off9 = sign_extend(instr & 0x1FF, 9);
             uint16_t target = pc + 1 + off9;
             const char *t_lbl = symbol_find(target);
@@ -205,6 +219,7 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             break;
         }
         case 0xF: { /* TRAP */
+            stats->trap_ops++;
             uint8_t trapvec = instr & 0xFF;
             switch (trapvec) {
                 case 0x20: printf("GETC\n"); break;
@@ -221,4 +236,22 @@ void disassemble_instruction(uint16_t *memory, uint16_t pc) {
             printf(".FILL x%04X\n", instr);
             break;
     }
+}
+
+/* Print structured static analysis metrics */
+void print_analysis_report(const AnalysisStats *stats, uint16_t orig_addr, uint16_t max_addr) {
+    printf("\n; ========================================================\n");
+    printf(";             STATIC ANALYSIS SUMMARY REPORT              \n");
+    printf("; ========================================================\n");
+    printf("; Memory Address Range      : x%04X - x%04X\n", orig_addr, max_addr - 1);
+    printf("; Total Words Processed     : %d\n", stats->total_words);
+    printf("; Executable Instructions   : %d (%.1f%%)\n", 
+           stats->instructions, (float)stats->instructions * 100.0f / (stats->total_words ? stats->total_words : 1));
+    printf(";   - ALU (Arithmetic/Logic): %d\n", stats->alu_ops);
+    printf(";   - Memory (Load/Store)   : %d\n", stats->memory_ops);
+    printf(";   - Control Flow (BR/JSR) : %d\n", stats->control_ops);
+    printf(";   - System Traps (TRAP)   : %d\n", stats->trap_ops);
+    printf("; String Data Words (.STRINGZ): %d\n", stats->string_words);
+    printf("; Subroutine Invocations    : %d\n", stats->subroutine_count);
+    printf("; ========================================================\n");
 }
